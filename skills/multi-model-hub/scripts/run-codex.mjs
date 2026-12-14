@@ -1,60 +1,22 @@
 #!/usr/bin/env node
 /**
- * Portable Tracked Wrapper for official OpenAI Codex CLI (`codex exec` & `codex exec review`).
+ * Portable Tracked Wrapper & Reusable Engine for official OpenAI Codex CLI
+ * (`codex exec` & `codex exec review`).
  * Zero external dependencies. Cross-platform (Windows, macOS, Linux).
  *
- * On Windows, directly locates `@openai/codex/bin/codex.js` and spawns `node` with `shell: false`
- * to avoid `cmd.exe` quoting bugs on paths containing spaces, parentheses, or `&`, falling back
- * to `codex.exe` / `cmd.exe` if installed via another method.
+ * Can be imported by `minimax-mcp.mjs` (`executeCodex`) or run directly as a CLI.
+ * On Windows, directly locates `@openai/codex/bin/codex.js` and spawns `node` with
+ * `shell: false` to avoid `cmd.exe` quoting bugs on paths with spaces or `&`.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { appendUsageRecord } from "./tracker.mjs";
 
-function parseArgs(argv) {
-  const opts = {
-    mode: "exec",
-    cwd: process.cwd(),
-    sandbox: "read-only",
-    model: "",
-    prompt: "",
-    promptFile: "",
-    outFile: "",
-    approveForMe: false,
-    skipGitCheck: false,
-    uncommitted: false,
-    base: "",
-    commit: "",
-    title: "",
-    summary: "",
-    dryRun: false,
-  };
-
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--mode" && argv[i + 1]) opts.mode = argv[++i];
-    else if ((a === "--cwd" || a === "-C") && argv[i + 1]) opts.cwd = argv[++i];
-    else if ((a === "--sandbox" || a === "-s") && argv[i + 1]) opts.sandbox = argv[++i];
-    else if ((a === "--model" || a === "-m") && argv[i + 1]) opts.model = argv[++i];
-    else if (a === "--prompt" && argv[i + 1]) opts.prompt = argv[++i];
-    else if (a === "--prompt-file" && argv[i + 1]) opts.promptFile = argv[++i];
-    else if ((a === "--out" || a === "-o") && argv[i + 1]) opts.outFile = argv[++i];
-    else if (a === "--summary" && argv[i + 1]) opts.summary = argv[++i];
-    else if (a === "--base" && argv[i + 1]) opts.base = argv[++i];
-    else if (a === "--commit" && argv[i + 1]) opts.commit = argv[++i];
-    else if (a === "--title" && argv[i + 1]) opts.title = argv[++i];
-    else if (a === "--uncommitted") opts.uncommitted = true;
-    else if (a === "--approve-for-me") opts.approveForMe = true;
-    else if (a === "--skip-git-repo-check") opts.skipGitCheck = true;
-    else if (a === "--dry-run") opts.dryRun = true;
-  }
-  return opts;
-}
-
-function detectDefaultCodexModel() {
+export function detectDefaultCodexModel() {
   try {
     const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
     const cfgPath = path.join(codexHome, "config.toml");
@@ -68,7 +30,7 @@ function detectDefaultCodexModel() {
   return "codex-default";
 }
 
-function resolveCodexRunner() {
+export function resolveCodexRunner() {
   if (process.platform !== "win32") {
     return { command: "codex", prefixArgs: [] };
   }
@@ -79,7 +41,6 @@ function resolveCodexRunner() {
     candidateDirs.push(path.join(process.env.APPDATA, "npm"));
   }
 
-  // Prefer launching @openai/codex's JS entrypoint directly via Node (avoids cmd.exe metacharacter issues)
   for (const dir of candidateDirs) {
     const codexJs = path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
     if (fs.existsSync(codexJs)) {
@@ -100,33 +61,86 @@ function resolveCodexRunner() {
   };
 }
 
-async function readStdinIfPiped() {
-  if (process.stdin.isTTY) return "";
-  let data = "";
-  process.stdin.setEncoding("utf8");
-  for await (const chunk of process.stdin) data += chunk;
-  return data;
+export function getCodexStatus() {
+  const runner = resolveCodexRunner();
+  const res = spawnSync(runner.command, [...runner.prefixArgs, "--version"], {
+    encoding: "utf8",
+    shell: false,
+    timeout: 10000,
+  });
+  const installed = res.status === 0;
+  const version = installed ? (res.stdout || "").trim().split(/\r?\n/).pop() || "unknown" : "";
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const authExists = fs.existsSync(path.join(codexHome, "auth.json"));
+  return {
+    installed,
+    version,
+    authExists,
+    defaultModel: detectDefaultCodexModel(),
+  };
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  let promptText = opts.prompt;
-  if (promptText === "-") {
-    promptText = opts.dryRun ? "<stdin>" : await readStdinIfPiped();
-  } else if (!promptText && opts.promptFile) {
-    promptText = fs.readFileSync(opts.promptFile, "utf8");
+function getGitChangedFiles(cwd) {
+  try {
+    const res = spawnSync("git", ["-C", cwd, "status", "--short"], {
+      encoding: "utf8",
+      shell: false,
+      timeout: 5000,
+    });
+    if (res.status === 0 && res.stdout) {
+      return res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+    }
+  } catch {
+    // Not a git repo or git unavailable
   }
-  if (!promptText && opts.mode !== "review" && !opts.dryRun) {
-    promptText = await readStdinIfPiped();
-  }
+  return [];
+}
 
-  const trimmedPrompt = promptText.trim();
+/**
+ * Execute official Codex CLI non-interactively, parse JSONL usage events,
+ * record to unified `usage-log.jsonl`, and refresh `dashboard.html`.
+ */
+export async function executeCodex(rawOpts = {}) {
+  const opts = {
+    mode: rawOpts.mode || "exec", // exec | review
+    cwd: rawOpts.cwd || process.cwd(),
+    sandbox: rawOpts.sandbox || "read-only",
+    model: rawOpts.model || "",
+    prompt: rawOpts.prompt || "",
+    outFile: rawOpts.outFile || "",
+    approveForMe: Boolean(rawOpts.approveForMe),
+    skipGitCheck: Boolean(rawOpts.skipGitCheck),
+    uncommitted: Boolean(rawOpts.uncommitted),
+    base: rawOpts.base || "",
+    commit: rawOpts.commit || "",
+    title: rawOpts.title || "",
+    summary: rawOpts.summary || "",
+    toolTag: rawOpts.toolTag || "",
+    timeoutMs: Number(rawOpts.timeoutMs || process.env.CODEX_TIMEOUT_MS || 300000),
+    dryRun: Boolean(rawOpts.dryRun),
+  };
+
+  const trimmedPrompt = String(opts.prompt || "").trim();
   if (opts.mode !== "review" && !trimmedPrompt) {
-    process.stderr.write("Error: Provide --prompt, --prompt-file, or stdin text (or use --mode review).\n");
-    process.exit(2);
+    return {
+      ok: false,
+      exitCode: 2,
+      error: "Provide a prompt (or use mode='review').",
+    };
   }
 
   const resolvedCwd = path.resolve(opts.cwd);
+  if (!fs.existsSync(resolvedCwd)) {
+    return {
+      ok: false,
+      exitCode: 2,
+      error: `Working directory does not exist: ${resolvedCwd}`,
+    };
+  }
+
   const codexArgs = ["exec", "-C", resolvedCwd, "-s", opts.sandbox, "--ephemeral", "--json"];
   if (opts.model) codexArgs.push("-m", opts.model);
   if (opts.approveForMe) codexArgs.push("--approve-for-me");
@@ -141,18 +155,21 @@ async function main() {
     ].filter(Boolean);
 
     if (scopeFlags.length > 1) {
-      process.stderr.write(
-        `Error: review mode accepts only one of --uncommitted, --base, or --commit (got: ${scopeFlags.join(", ")}).\n`
-      );
-      process.exit(2);
+      return {
+        ok: false,
+        exitCode: 2,
+        error: `review mode accepts only one of --uncommitted, --base, or --commit (got: ${scopeFlags.join(", ")}).`,
+      };
     }
 
     if (scopeFlags.length > 0 && trimmedPrompt) {
-      process.stderr.write(
-        `Error: Codex CLI does not allow combining ${scopeFlags[0]} with a custom prompt in \`codex exec review\`. ` +
-          "Omit the prompt for built-in diff review, omit the scope flag for custom review instructions, or use `--mode exec --sandbox read-only`.\n"
-      );
-      process.exit(2);
+      return {
+        ok: false,
+        exitCode: 2,
+        error:
+          `Codex CLI does not allow combining ${scopeFlags[0]} with a custom prompt in \`codex exec review\`. ` +
+          "Omit the prompt for built-in diff review, omit the scope flag for custom review instructions, or use codex_ask / `--mode exec --sandbox read-only`.",
+      };
     }
 
     codexArgs.push("review");
@@ -178,10 +195,11 @@ async function main() {
   const fullArgs = [...runner.prefixArgs, ...codexArgs];
 
   if (opts.dryRun) {
-    process.stdout.write(
-      `${JSON.stringify({ command: runner.command, args: fullArgs, cwd: resolvedCwd, sendPromptToStdin }, null, 2)}\n`
-    );
-    process.exit(0);
+    return {
+      ok: true,
+      exitCode: 0,
+      dryRunInfo: { command: runner.command, args: fullArgs, cwd: resolvedCwd, sendPromptToStdin },
+    };
   }
 
   const startedAt = Date.now();
@@ -192,7 +210,7 @@ async function main() {
   });
 
   if (sendPromptToStdin) {
-    child.stdin.write(promptText, "utf8");
+    child.stdin.write(opts.prompt, "utf8");
   }
   child.stdin.end();
 
@@ -203,6 +221,20 @@ async function main() {
   let cachedInputTokens = 0;
   let outputTokens = 0;
   let errorMsg = "";
+  let timedOut = false;
+
+  const timer =
+    opts.timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          errorMsg = `Codex CLI execution timed out after ${opts.timeoutMs}ms`;
+          try {
+            child.kill();
+          } catch {
+            // Ignore kill error
+          }
+        }, opts.timeoutMs)
+      : null;
 
   function processLine(line) {
     const trimmed = line.trim();
@@ -244,12 +276,13 @@ async function main() {
     });
   });
 
+  if (timer) clearTimeout(timer);
   if (stdoutBuf.trim()) processLine(stdoutBuf);
 
   const durationMs = Date.now() - startedAt;
   const resolvedModel = opts.model || detectDefaultCodexModel();
   const finalReply = agentMessages.join("\n\n").trim();
-  const status = exitCode === 0 && !errorMsg ? "ok" : "error";
+  const status = !timedOut && exitCode === 0 && !errorMsg ? "ok" : "error";
 
   if (status === "error" && !errorMsg) {
     errorMsg = stderrBuf.trim().slice(0, 240) || `codex exited with code ${exitCode}`;
@@ -261,15 +294,25 @@ async function main() {
       ? `commit:${opts.commit}`
       : "uncommitted";
 
+  const toolName =
+    opts.toolTag ||
+    (opts.mode === "review"
+      ? "codex_review"
+      : opts.sandbox === "workspace-write"
+        ? "codex_implement"
+        : "codex_exec");
+
+  const totalTokens = inputTokens + outputTokens;
+
   appendUsageRecord({
     provider: "codex",
-    tool: opts.mode === "review" ? "codex_review" : "codex_exec",
+    tool: toolName,
     model: resolvedModel,
     status,
     input_tokens: inputTokens,
     cached_input_tokens: cachedInputTokens,
     output_tokens: outputTokens,
-    total_tokens: inputTokens + outputTokens,
+    total_tokens: totalTokens,
     duration_ms: durationMs,
     workspace: path.basename(resolvedCwd),
     task_preview:
@@ -282,23 +325,121 @@ async function main() {
     fs.writeFileSync(opts.outFile, finalReply, "utf8");
   }
 
-  if (finalReply) {
-    process.stdout.write(`${finalReply}\n`);
-  }
-  const totalTokens = inputTokens + outputTokens;
-  process.stdout.write(
-    `\n---\n[Codex | model: ${resolvedModel} | input_tokens: ${inputTokens} (cached: ${cachedInputTokens}), output_tokens: ${outputTokens}, total: ${totalTokens}, duration: ${(durationMs / 1000).toFixed(2)}s | 已记账]\n`
-  );
+  const authHint =
+    status === "error" && /login|auth|unauthorized|401|credential|sign in/i.test(`${errorMsg}\n${stderrBuf}`)
+      ? "检测到未登录或登录已过期，请在本机终端运行 `codex login` 使用 ChatGPT Plus 账号完成登录。"
+      : "";
 
-  if (status === "error") {
-    if (/login|auth|unauthorized|401|credential|sign in/i.test(`${errorMsg}\n${stderrBuf}`)) {
-      process.stderr.write(
-        "[codex] 提示：检测到未登录或登录已过期，请在本机终端运行 `codex login` 使用 ChatGPT Plus 账号完成登录。\n"
-      );
+  const changedFiles = opts.sandbox === "workspace-write" ? getGitChangedFiles(resolvedCwd) : [];
+
+  return {
+    ok: status === "ok",
+    exitCode: status === "ok" ? 0 : exitCode || 1,
+    status,
+    tool: toolName,
+    model: resolvedModel,
+    reply: finalReply,
+    input_tokens: inputTokens,
+    cached_input_tokens: cachedInputTokens,
+    output_tokens: outputTokens,
+    total_tokens: totalTokens,
+    duration_ms: durationMs,
+    error: status === "error" ? errorMsg : "",
+    authHint,
+    changedFiles,
+  };
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    mode: "exec",
+    cwd: process.cwd(),
+    sandbox: "read-only",
+    model: "",
+    prompt: "",
+    promptFile: "",
+    outFile: "",
+    approveForMe: false,
+    skipGitCheck: false,
+    uncommitted: false,
+    base: "",
+    commit: "",
+    title: "",
+    summary: "",
+    dryRun: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--mode" && argv[i + 1]) opts.mode = argv[++i];
+    else if ((a === "--cwd" || a === "-C") && argv[i + 1]) opts.cwd = argv[++i];
+    else if ((a === "--sandbox" || a === "-s") && argv[i + 1]) opts.sandbox = argv[++i];
+    else if ((a === "--model" || a === "-m") && argv[i + 1]) opts.model = argv[++i];
+    else if (a === "--prompt" && argv[i + 1]) opts.prompt = argv[++i];
+    else if (a === "--prompt-file" && argv[i + 1]) opts.promptFile = argv[++i];
+    else if ((a === "--out" || a === "-o") && argv[i + 1]) opts.outFile = argv[++i];
+    else if (a === "--summary" && argv[i + 1]) opts.summary = argv[++i];
+    else if (a === "--base" && argv[i + 1]) opts.base = argv[++i];
+    else if (a === "--commit" && argv[i + 1]) opts.commit = argv[++i];
+    else if (a === "--title" && argv[i + 1]) opts.title = argv[++i];
+    else if (a === "--uncommitted") opts.uncommitted = true;
+    else if (a === "--approve-for-me") opts.approveForMe = true;
+    else if (a === "--skip-git-repo-check") opts.skipGitCheck = true;
+    else if (a === "--dry-run") opts.dryRun = true;
+  }
+  return opts;
+}
+
+async function readStdinIfPiped() {
+  if (process.stdin.isTTY) return "";
+  let data = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) data += chunk;
+  return data;
+}
+
+async function cliMain() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  let promptText = opts.prompt;
+  if (promptText === "-") {
+    promptText = opts.dryRun ? "<stdin>" : await readStdinIfPiped();
+  } else if (!promptText && opts.promptFile) {
+    promptText = fs.readFileSync(opts.promptFile, "utf8");
+  }
+  if (!promptText && opts.mode !== "review" && !opts.dryRun) {
+    promptText = await readStdinIfPiped();
+  }
+
+  const res = await executeCodex({ ...opts, prompt: promptText });
+
+  if (opts.dryRun) {
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error}\n`);
+      process.exit(res.exitCode || 2);
     }
-    process.stderr.write(`${errorMsg}\n`);
-    process.exit(exitCode || 1);
+    process.stdout.write(`${JSON.stringify(res.dryRunInfo, null, 2)}\n`);
+    process.exit(0);
+  }
+
+  if (res.reply) {
+    process.stdout.write(`${res.reply}\n`);
+  }
+
+  if (res.model) {
+    process.stdout.write(
+      `\n---\n[Codex | model: ${res.model} | input_tokens: ${res.input_tokens} (cached: ${res.cached_input_tokens}), output_tokens: ${res.output_tokens}, total: ${res.total_tokens}, duration: ${(res.duration_ms / 1000).toFixed(2)}s | 已记账]\n`
+    );
+  }
+
+  if (!res.ok) {
+    if (res.authHint) {
+      process.stderr.write(`[codex] 提示：${res.authHint}\n`);
+    }
+    process.stderr.write(`${res.error}\n`);
+    process.exit(res.exitCode || 1);
   }
 }
 
-void main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  void cliMain();
+}

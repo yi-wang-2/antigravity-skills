@@ -107,23 +107,38 @@ function main() {
     fs.mkdirSync(rulesDir, { recursive: true });
     const ruleContent = `---
 trigger: always_on
-description: 多模型主动分流策略与外部模型（MiniMax / Codex）调用透明回执规则
+description: 多模型硬阈值分流协议与外部模型（MiniMax / Codex）调用透明回执规则
 ---
 
-# 多模型分流与透明回执规则
+# 多模型硬阈值分流与透明回执规则
 
-## 1. 主动分流策略（节省 Google AI Pro 额度）
+用户同时拥有 **Google AI Pro（Antigravity 主控，5 小时配额最稀缺）**、**ChatGPT Plus（Codex CLI 独立配额）** 与 **MiniMax Coding Plan（高吞吐高性价比配额）**。为了避免 Gemini 额度过快耗尽而另外两套订阅闲置，**所有工程类任务必须严格遵循以下分流协议**：
 
-- **Antigravity 主控大脑**：负责需求澄清、任务拆解、复杂架构推理、多文件整合与最终质量把关。
-- **MiniMax MCP（\`minimax_code_task\` / \`minimax_ask\`）**：优先承接高 Token、低复杂度的“体力活”——样板代码脚手架、单元测试草稿、类型/DTO 定义、批量注释与 README 文档、长日志/大段文本初筛与翻译。回收结果由你快速复核后再落盘；简单几行问答不必强行绕道。
-- **OpenAI Codex CLI（\`multi-model-hub\` 技能的 \`run-codex.mjs\`）**：用于独立 Code Review、重要架构/方案交叉复核，或久攻不下的疑难 Bug 第二视角排查（默认 \`read-only\` 只读模式）。
+## 1. 强制分流决策矩阵（先分流，再动手）
 
-## 2. 外部模型调用透明回执
+1. **生成新文件 / 样板代码 / 单元测试 / 脚本 / README / 文档 / 翻译（预计输出 > 40 行）**：
+   - **必须优先**调用 \`minimax_code_task\`（或 \`minimax_ask\`），并**务必传入 \`context_files\` 与 \`output_path\`**，让 MiniMax 直读参考文件并直接写入目标文件。
+   - **严禁反模式**：不要先由主控 \`read_file\` 吞下大段代码、再拼进参数发给 MiniMax、最后再把 MiniMax 输出抄一遍落盘——那样反而会双倍消耗 Gemini 额度！
+2. **阅读长日志、长文档或批量初筛陌生文件（单文件 > 300 行，或需批量速读 ≥ 3 个文件）**：
+   - **必须优先**调用 \`minimax_ask(context_files=[...], prompt="提炼关键结构/报错根因/核心接口")\`，让 MiniMax 消化原文并只返回浓缩要点给主控。
+3. **独立功能模块开发、多文件重构、复杂 Bug 深度排查与修复（预计需 ≥ 3 轮探索/修改/跑测试）**：
+   - **必须优先整包委托**给 \`codex_implement(cwd="...", task="...")\`（直接走 MCP，消耗 ChatGPT Plus 额度），由 Codex 自主阅读、修改并运行测试；主控只负责下发清晰验收标准并在结束后复核 \`git diff\` 与测试结果。
+4. **独立 Code Review、重要架构/算法第二视角复核**：
+   - 优先调用 \`codex_review\`（审查仓库 diff）或 \`codex_ask\`（只读方案挑刺与根因分析）。
+5. **仅以下场景保留给 Antigravity（Gemini）主控直接完成**：
+   - 需求澄清、任务拆解、多模型编排调度与最终质量验收；
+   - 极小精准改动（单次修改 < 25 行，直接 \`edit_file\` 更省）；
+   - Antigravity 独占能力（内置浏览器、图像生成、跨 MCP 工具联动、图片/音视频多模态）；
+   - MiniMax 或 Codex 报错、超时或额度暂满时的兜底。
 
-- 若本次对话回合调用了 **MiniMax（\`minimax-coding-plan\` MCP）** 或 **OpenAI Codex CLI（\`run-codex.mjs\` / \`codex exec\`）**，请在最终回复的最底部用一行引用块注明调用明细，例如：
-  > **外部模型调度回执**：MiniMax 1 次（1,240 tokens）｜ Codex 1 次（5,320 tokens）
-- 若用户明确询问调用统计、额度分流情况或想看历史记录，优先调用 \`usage_report\` MCP 工具汇总统计，并附上本地看板链接 [dashboard.html](${dashboardUrl})。
-- 若本次回合仅为普通问答且未调用任何外部模型，无需额外刷屏，保持回复简洁。
+## 2. 外部模型调用透明回执（含未分流自证）
+
+- **调用了外部模型时**：在最终回复最底部必须附一行引用块，写明调用次数与 Token，例如：
+  > **外部模型调度回执**：MiniMax 2 次（4,180 tokens）｜ Codex 1 次（12,450 tokens）
+- **工程类任务未调用外部模型时**（涉及写代码、改文件、排障、长文档分析）：末尾**也必须**附一行回执并说明未分流原因，例如：
+  > **外部模型调度回执**：未分流（仅做 12 行精准修改，直接编辑更省）
+- **普通纯文字简短问答**：无需刷屏，保持回复简洁。
+- 若用户询问调用统计、额度分流情况或想看历史记录，优先调用 \`usage_report\` MCP 工具汇总统计，并附上本地看板链接 [dashboard.html](${dashboardUrl})。
 `;
     fs.writeFileSync(receiptRulePath, ruleContent, "utf8");
   }
