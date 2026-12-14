@@ -49,7 +49,14 @@ description: >-
 ### 1. 仓库独立代码审查（只读，推荐）
 
 ```bash
-node <SKILL_DIR>/scripts/run-codex.mjs --mode review --cwd "<工作区路径>" --sandbox read-only --summary "独立代码审查"
+# 审查当前未提交改动（默认 --uncommitted）
+node <SKILL_DIR>/scripts/run-codex.mjs --mode review --cwd "<工作区路径>" --uncommitted --summary "独立代码审查"
+
+# 对比指定基准分支（如 main）
+node <SKILL_DIR>/scripts/run-codex.mjs --mode review --cwd "<工作区路径>" --base main --summary "分支改动审查"
+
+# 审查指定提交（注意：--uncommitted / --base / --commit 与自定义 prompt 互斥；如需自定义审查要求请去掉范围参数或改用 --mode exec）
+node <SKILL_DIR>/scripts/run-codex.mjs --mode review --cwd "<工作区路径>" --commit <sha> --summary "单次提交审查"
 ```
 
 ### 2. 第二意见 / 方案挑刺 / 疑难分析（只读，不改文件）

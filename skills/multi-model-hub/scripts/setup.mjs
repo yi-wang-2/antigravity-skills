@@ -107,10 +107,18 @@ function main() {
     fs.mkdirSync(rulesDir, { recursive: true });
     const ruleContent = `---
 trigger: always_on
-description: 每次任务调用外部模型（MiniMax / Codex）后，在最终回复末尾附带简明调用回执
+description: 多模型主动分流策略与外部模型（MiniMax / Codex）调用透明回执规则
 ---
 
-# 外部模型调用透明回执规则
+# 多模型分流与透明回执规则
+
+## 1. 主动分流策略（节省 Google AI Pro 额度）
+
+- **Antigravity 主控大脑**：负责需求澄清、任务拆解、复杂架构推理、多文件整合与最终质量把关。
+- **MiniMax MCP（\`minimax_code_task\` / \`minimax_ask\`）**：优先承接高 Token、低复杂度的“体力活”——样板代码脚手架、单元测试草稿、类型/DTO 定义、批量注释与 README 文档、长日志/大段文本初筛与翻译。回收结果由你快速复核后再落盘；简单几行问答不必强行绕道。
+- **OpenAI Codex CLI（\`multi-model-hub\` 技能的 \`run-codex.mjs\`）**：用于独立 Code Review、重要架构/方案交叉复核，或久攻不下的疑难 Bug 第二视角排查（默认 \`read-only\` 只读模式）。
+
+## 2. 外部模型调用透明回执
 
 - 若本次对话回合调用了 **MiniMax（\`minimax-coding-plan\` MCP）** 或 **OpenAI Codex CLI（\`run-codex.mjs\` / \`codex exec\`）**，请在最终回复的最底部用一行引用块注明调用明细，例如：
   > **外部模型调度回执**：MiniMax 1 次（1,240 tokens）｜ Codex 1 次（5,320 tokens）

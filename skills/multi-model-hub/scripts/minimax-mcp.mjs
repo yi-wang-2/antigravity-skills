@@ -17,7 +17,7 @@ import {
 
 const SERVER_INFO = {
   name: "minimax-coding-plan",
-  version: "1.2.0",
+  version: "1.3.0",
 };
 
 const DEFAULT_BASE_URL = "https://api.minimaxi.com/anthropic";
@@ -40,6 +40,13 @@ function getConfig() {
   const defaultModel = (process.env.MINIMAX_MODEL || DEFAULT_MODEL).trim();
   const timeoutMs = Number(process.env.MINIMAX_TIMEOUT_MS || 180000);
   return { apiKey, baseUrl, defaultModel, timeoutMs };
+}
+
+function resolveMessagesEndpoint(baseUrl) {
+  const cleaned = String(baseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
+  if (cleaned.endsWith("/v1/messages")) return cleaned;
+  if (cleaned.endsWith("/v1")) return `${cleaned}/messages`;
+  return `${cleaned}/v1/messages`;
 }
 
 function isKeyConfigured(apiKey) {
@@ -73,6 +80,10 @@ const TOOLS = [
           description: "MiniMax model ID (e.g., MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3).",
         },
         max_tokens: { type: "integer", description: "Maximum output tokens (default: 4096)." },
+        temperature: {
+          type: "number",
+          description: "Optional sampling temperature in (0, 1.0].",
+        },
         include_thinking: {
           type: "boolean",
           description: "Whether to include MiniMax thinking blocks in output (default: false).",
@@ -93,6 +104,10 @@ const TOOLS = [
         task: { type: "string", description: "Clear description of the coding task to perform." },
         language: { type: "string", description: "Programming language or framework." },
         code_context: { type: "string", description: "Relevant existing code snippets or context." },
+        constraints: {
+          type: "string",
+          description: "Optional coding conventions, test framework, edge cases, or formatting rules.",
+        },
         model: { type: "string", description: "Optional MiniMax model ID override (default: MiniMax-M4)." },
         max_tokens: { type: "integer", description: "Maximum output tokens (default: 8192)." },
         include_thinking: {
@@ -138,6 +153,7 @@ async function callMiniMax({
   system,
   model,
   maxTokens,
+  temperature,
   includeThinking,
   workspace,
   taskPreview,
@@ -157,13 +173,19 @@ async function callMiniMax({
     };
   }
 
-  const endpoint = `${cfg.baseUrl}/v1/messages`;
+  const endpoint = resolveMessagesEndpoint(cfg.baseUrl);
   const payload = {
     model: targetModel,
     max_tokens: Number.isInteger(maxTokens) && maxTokens > 0 ? maxTokens : 4096,
     messages: [{ role: "user", content: prompt }],
   };
   if (system && system.trim()) payload.system = system.trim();
+  if (temperature !== undefined && temperature !== null && temperature !== "") {
+    const t = Number(temperature);
+    if (Number.isFinite(t)) {
+      payload.temperature = Math.max(0.01, Math.min(1.0, t));
+    }
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
@@ -275,7 +297,7 @@ async function handleToolCall(name, args = {}) {
     const lines = [
       `Server: ${SERVER_INFO.name} v${SERVER_INFO.version}`,
       `Base URL: ${cfg.baseUrl}`,
-      `Endpoint: ${cfg.baseUrl}/v1/messages`,
+      `Endpoint: ${resolveMessagesEndpoint(cfg.baseUrl)}`,
       `Default Model: ${cfg.defaultModel}`,
       `API Key: ${maskKey(cfg.apiKey)}`,
       `Ready: ${isKeyConfigured(cfg.apiKey) ? "YES" : "NO (请在 mcp_config.json 中填写 MINIMAX_API_KEY)"}`,
@@ -309,6 +331,7 @@ async function handleToolCall(name, args = {}) {
       system: args.system,
       model: args.model,
       maxTokens: args.max_tokens ?? 4096,
+      temperature: args.temperature,
       includeThinking: Boolean(args.include_thinking),
       workspace: args.workspace,
       taskPreview: args.prompt,
@@ -323,6 +346,7 @@ async function handleToolCall(name, args = {}) {
     const promptParts = [];
     if (args.language) promptParts.push(`语言/技术栈：${args.language}`);
     promptParts.push(`任务要求：\n${args.task}`);
+    if (args.constraints) promptParts.push(`规范与约束：\n${args.constraints}`);
     if (args.code_context) promptParts.push(`参考代码上下文：\n\`\`\`\n${args.code_context}\n\`\`\``);
     const result = await callMiniMax({
       toolName: "minimax_code_task",
@@ -344,48 +368,51 @@ async function handleToolCall(name, args = {}) {
 function sendMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
-function sendResult(id, result) {
-  sendMessage({ jsonrpc: "2.0", id, result });
+function makeResult(id, result) {
+  return { jsonrpc: "2.0", id, result };
 }
-function sendError(id, code, message) {
-  sendMessage({ jsonrpc: "2.0", id, error: { code, message } });
+function makeError(id, code, message) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
 async function handleMessage(msg) {
-  if (!msg || typeof msg !== "object") return;
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    return makeError(null, -32600, "Invalid Request");
+  }
   const { id, method, params } = msg;
   const isNotification = id === undefined || id === null;
 
   try {
     switch (method) {
       case "initialize": {
-        sendResult(id, {
+        return makeResult(id, {
           protocolVersion: params?.protocolVersion || "2024-11-05",
           capabilities: { tools: {} },
           serverInfo: SERVER_INFO,
         });
-        return;
       }
       case "notifications/initialized":
       case "notifications/cancelled":
-        return;
+      case "notifications/roots/list_changed":
+        return null;
       case "ping":
-        if (!isNotification) sendResult(id, {});
-        return;
+        return isNotification ? null : makeResult(id, {});
       case "tools/list":
-        sendResult(id, { tools: TOOLS });
-        return;
+        return makeResult(id, { tools: TOOLS });
       case "tools/call": {
         const res = await handleToolCall(params?.name, params?.arguments);
-        sendResult(id, res);
-        return;
+        return makeResult(id, res);
       }
+      case "resources/list":
+        return makeResult(id, { resources: [] });
+      case "prompts/list":
+        return makeResult(id, { prompts: [] });
       default:
-        if (!isNotification) sendError(id, -32601, `Method not found: ${method}`);
+        return isNotification ? null : makeError(id, -32601, `Method not found: ${method}`);
     }
   } catch (err) {
     process.stderr.write(`[minimax-coding-plan] Internal error: ${err?.stack || err}\n`);
-    if (!isNotification) sendError(id, -32603, err?.message || "Internal server error");
+    return isNotification ? null : makeError(id, -32603, err?.message || "Internal server error");
   }
 }
 
@@ -404,11 +431,23 @@ rl.on("line", (line) => {
     parsed = JSON.parse(trimmed);
   } catch (err) {
     process.stderr.write(`[minimax-coding-plan] Invalid JSON received: ${err.message}\n`);
-    sendError(null, -32700, "Parse error");
+    sendMessage(makeError(null, -32700, "Parse error"));
     return;
   }
+
   pending += 1;
-  Promise.resolve(handleMessage(parsed)).finally(() => {
+  const work = Array.isArray(parsed)
+    ? parsed.length === 0
+      ? Promise.resolve(sendMessage(makeError(null, -32600, "Invalid Request")))
+      : Promise.all(parsed.map((item) => handleMessage(item))).then((results) => {
+          const replies = results.filter((r) => r !== null);
+          if (replies.length > 0) sendMessage(replies);
+        })
+    : handleMessage(parsed).then((reply) => {
+        if (reply !== null) sendMessage(reply);
+      });
+
+  work.finally(() => {
     pending -= 1;
     maybeExit();
   });
