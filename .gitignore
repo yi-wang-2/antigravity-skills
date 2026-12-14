@@ -1,0 +1,19 @@
+# Logs & local tracking artifacts
+usage-log.jsonl
+*.jsonl
+dashboard.html
+*.log
+
+# Secrets & environment files
+.env
+.env.*
+mcp_config.json
+auth.json
+*secret*
+*token*
+
+# Dependencies & OS files
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
