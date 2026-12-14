@@ -7,6 +7,7 @@
 | Skill 名称 | 目录 | 简介 |
 | :--- | :--- | :--- |
 | **multi-model-hub** | [`skills/multi-model-hub`](./skills/multi-model-hub) | 统一编排 **Google AI Pro（Antigravity）** + **ChatGPT Plus（官方 Codex CLI）** + **MiniMax Coding Plan（零依赖 MCP Server）**，自带统一 JSONL 用量记账本与离线可视化 HTML 看板。 |
+| **gpu-orchestrator** | [`skills/gpu-orchestrator`](./skills/gpu-orchestrator) | 跨项目调度分散在云端（如智星云）与内网的 PyTorch GPU 算力池：提交/监控实验、免 SSH 查看实时日志、一行命令内网并网及瘦身 Checkpoint 规范（零密钥薄 Skill）。 |
 
 ---
 
